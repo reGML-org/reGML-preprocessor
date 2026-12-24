@@ -1,0 +1,20 @@
+# Build directories
+build/
+build-*/
+out/
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.out
+*.wasm
+*.mjs
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.user
+.vscode/
