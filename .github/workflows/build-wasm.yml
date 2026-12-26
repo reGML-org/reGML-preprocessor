@@ -41,6 +41,9 @@ jobs:
             src/binary_view.hpp
             src/bit_cast.hpp
             src/dsi_sndpack.hpp
+            src/aot_format.hpp
+            src/decoder.hpp
+            src/decoder.cpp
           sparse-checkout-cone-mode: false
 
       - uses: mymindstorm/setup-emsdk@v14

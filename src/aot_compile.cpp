@@ -23,7 +23,6 @@ namespace {
 constexpr std::uint16_t kNoSlot = 0xFFFFu;
 constexpr std::size_t kMaxDsiLocalSlots = 128;
 
-// Exact match of GameSession::Impl::ensure_program_exec_meta() naming checks.
 bool parse_argument_name(std::string_view name, int &index, int &variant) noexcept {
     if (!name.starts_with("argument"))
         return false;
@@ -77,6 +76,56 @@ struct VariMap {
     std::vector<std::string> names;
     std::unordered_map<std::uint32_t, std::uint32_t> file_offset_to_var_id;
 };
+
+struct FuncMap {
+    std::vector<std::string> names;
+    std::unordered_map<std::uint32_t, std::uint32_t> file_offset_to_func_id;
+};
+
+FuncMap build_func_map(const Package &package) {
+    FuncMap result;
+    const std::uint8_t bc_ver = package.general_info() ? package.general_info()->bytecode_version : 15;
+    const auto *func = package.find_chunk("FUNC");
+    if (!func)
+        return result;
+    const auto bytes = package.view();
+    const auto base = func->data_offset;
+    const auto end = base + func->size;
+    if (func->size < 8)
+        return result;
+    std::size_t pos = base;
+    const auto count = bytes.u32(pos);
+    pos += 4;
+    for (std::uint32_t fi = 0; fi < count && pos + 12 <= end; ++fi) {
+        const auto name_ptr = bytes.u32(pos);
+        const auto occurrences = bytes.u32(pos + 4);
+        const auto first_addr = bytes.u32(pos + 8);
+        pos += 12;
+        if (name_ptr >= bytes.size()) {
+            result.names.emplace_back();
+            continue;
+        }
+        std::size_t str_end = name_ptr;
+        while (str_end < bytes.size() && bytes.bytes().data()[str_end] != 0)
+            ++str_end;
+        result.names.emplace_back(reinterpret_cast<const char *>(bytes.bytes().data() + name_ptr),
+                                  str_end - name_ptr);
+        if (bc_ver >= 15 && occurrences > 0 && occurrences < 200000 && first_addr < bytes.size()) {
+            std::uint32_t addr = first_addr;
+            for (std::uint32_t occ = 0; occ < occurrences; ++occ) {
+                if (addr + 4 > bytes.size())
+                    break;
+                result.file_offset_to_func_id[addr] = fi;
+                const auto next_word = bytes.u32(addr + 4);
+                const std::uint32_t delta = next_word & 0x07FFFFFFu;
+                if (delta == 0)
+                    break;
+                addr += delta;
+            }
+        }
+    }
+    return result;
+}
 
 VariMap build_vari_map(const Package &package) {
     VariMap result;
@@ -192,8 +241,6 @@ LocalInfo compute_local_info(const Program &program, const VariMap &vari) {
     return info;
 }
 
-// ARMv5TE Thumb-1 (16-bit only) encoder with inline literal pool flushing and
-// unlimited-range PIC jump fixups (ldr r3, [pc, #lit]; add r3, pc; bx r3).
 class ThumbEmitter {
   public:
     std::vector<std::uint8_t> bytes;
@@ -267,7 +314,6 @@ class ThumbEmitter {
             static_cast<std::uint8_t>(tag), aux});
     }
 
-    // Check if an unresolved literal is getting close to the 1020-byte ldr [pc] reach.
     bool needs_pool_flush() const noexcept {
         for (const auto &lf : lit_fixups) {
             if (!lf.resolved && bytes.size() >= lf.instr_pos && (bytes.size() - lf.instr_pos) > 760)
@@ -276,7 +322,6 @@ class ThumbEmitter {
         return false;
     }
 
-    // Flush all pending literals in-place (caller skips over if fallthrough is live).
     bool flush_pool(bool need_skip_branch) {
         bool any = false;
         for (const auto &lf : lit_fixups) {
@@ -322,7 +367,6 @@ class ThumbEmitter {
             patch16(lf.instr_pos,
                     static_cast<std::uint16_t>(0x4800 | (lf.reg << 8) | (delta >> 2)));
             if (lf.is_rel_target) {
-                // Save literal address into lf.value so finalize() patches the signed delta!
                 lf.value = static_cast<std::uint32_t>(addr);
             }
             lf.resolved = true;
@@ -332,7 +376,6 @@ class ThumbEmitter {
         return true;
     }
 
-    // Core Thumb-1 ops
     void nop() { emit16(0x46C0); }
     void mov_imm8(int rd, int imm8) { emit16(static_cast<std::uint16_t>(0x2000 | (rd << 8) | (imm8 & 0xFF))); }
     void mov_reg(int rd, int rm) {
@@ -390,20 +433,16 @@ class ThumbEmitter {
         emit16(static_cast<std::uint16_t>(0x4800 | (rd << 8)));
     }
 
-    // Unlimited-range PIC unconditional jump using r3:
-    //   align4; ldr r3, [pc, #lit]; add r3, pc; bx r3
-    //   (8 bytes max, works across ANY script size!)
     void jmp_long(std::size_t target_label) {
         align4(0x46C0);
         const std::size_t ldr_pos = bytes.size();
         emit16(static_cast<std::uint16_t>(0x4800 | (3 << 8))); // ldr r3, [pc, #lit]
         const std::size_t add_pos = bytes.size();
-        add_hi_pc(3); // add r3, pc (pc = add_pos + 4, guaranteed even)
+        add_hi_pc(3);
         bx_reg(3);    // bx r3 (delta has | 1 so stays in Thumb mode)
         lit_fixups.push_back({ldr_pos, 3, 0, true, target_label, add_pos, false});
     }
 
-    // Unlimited-range PIC conditional jump using r3 (inverts cond over jmp_long).
     void b_cond_long(int cond, std::size_t target_label) {
         const auto lbl_skip = new_label();
         branch_fixups.push_back({bytes.size(), lbl_skip, cond ^ 1});
@@ -412,7 +451,6 @@ class ThumbEmitter {
         bind_label(lbl_skip);
     }
 
-    // Short branch strictly for tiny local diamonds (guaranteed <= ±120 bytes!).
     void b_short_cond(int cond, std::size_t target_label) {
         branch_fixups.push_back({bytes.size(), target_label, cond});
         emit16(static_cast<std::uint16_t>(0xD000 | ((cond & 0xF) << 8)));
@@ -430,7 +468,6 @@ class ThumbEmitter {
     bool finalize() {
         if (!flush_pool(false))
             return false;
-        // Patch relative PIC jump deltas after all labels & pools are finalized.
         for (const auto &lf : lit_fixups) {
             if (!lf.is_rel_target)
                 continue;
@@ -516,8 +553,6 @@ bool is_pow2_pos(std::int32_t v, int &shift_out) noexcept {
 
 bool is_i32_type(DataType t) noexcept { return t == DataType::int32 || t == DataType::int16; }
 
-// ARM946E-S optimization: Thumb-1 MULS is ALWAYS 4 fixed cycles (updates N/Z flags).
-// Emit 1-2 cycle shift-add/sub using scratch r1 for common constant multipliers!
 bool try_emit_mul_shift_add(ThumbEmitter &e, int rVal, int rTmp, std::int32_t c) {
     int sh = 0;
     if (is_pow2_pos(c, sh) && sh >= 1 && sh <= 31) {
@@ -538,17 +573,11 @@ bool try_emit_mul_shift_add(ThumbEmitter &e, int rVal, int rTmp, std::int32_t c)
     }
 }
 
-// Pinned registers:
-//   r4 = AotCtx*
-//   r5 = local_slots* (uint64_t*, DTCM)
-//   r6 = kNanBoxI32Tag (0xFFF80001)
-//   r7 = AotHostTable*
 constexpr int kRegCtx = 4;
 constexpr int kRegLocals = 5;
 constexpr int kRegTagI32 = 6;
 constexpr int kRegHost = 7;
 
-// Helper: load address of ctx->eval_stack[slot] into rAddr.
 void emit_eval_addr(ThumbEmitter &e, int rAddr, int slot) {
     const int off = aot::kCtxOffEvalStack + slot * 8;
     e.mov_reg(rAddr, kRegCtx);
@@ -560,16 +589,13 @@ void emit_eval_addr(ThumbEmitter &e, int rAddr, int slot) {
     }
 }
 
-// Helper: emit call host->fn(args in r0..r2; r3 is caller-clobbered scratch).
 void emit_host_call_3(ThumbEmitter &e, int host_off) {
     e.ldr_imm(3, kRegHost, host_off);
     e.blx_reg(3);
 }
 
-// Helper: emit call host->fn(args in r0..r3, optional 5th arg already at [sp, #0]).
-// Preserves r3 across loading the function pointer by staging fn in ip (r12).
 void emit_host_call(ThumbEmitter &e, int host_off) {
-    e.emit16(0xB082);                 // sub sp, #8 (8-byte AAPCS aligned)
+    e.emit16(0xB082);
     e.emit16(0x9300);                 // str r3, [sp, #0]
     e.ldr_imm(3, kRegHost, host_off); // r3 = host->fn
     e.emit16(0x469C);                 // mov ip, r3
@@ -578,9 +604,8 @@ void emit_host_call(ThumbEmitter &e, int host_off) {
     e.emit16(0x47E0);                 // blx ip
 }
 
-// Helper: emit call host->fn with 5th arg pushed on stack (call_fn uses 5 args: ctx, insn, args, argc, out).
 void emit_host_call_5(ThumbEmitter &e, int host_off, int rArg4) {
-    e.emit16(0xB082); // sub sp, #8 (8-byte AAPCS aligned)
+    e.emit16(0xB082);
     e.emit16(static_cast<std::uint16_t>(0x9000 | (rArg4 << 8))); // str rArg4, [sp, #0]
     emit_host_call(e, host_off);
     e.emit16(0xB002); // add sp, #8
@@ -654,6 +679,7 @@ bool try_compile_script(std::uint32_t code_id,
                         BinaryView raw_code,
                         const Program &program,
                         const VariMap &vari,
+                        const FuncMap &funcs,
                         const std::vector<std::string_view> &str_table,
                         CompiledScript &out,
                         CompileStats &stats) {
@@ -666,8 +692,6 @@ bool try_compile_script(std::uint32_t code_id,
     if (local_info.slot_count > kMaxDsiLocalSlots)
         return false;
 
-    // Reject scripts using push_env/pop_env (with-loops), call_v, extended break, or ret.
-    // or verify branch targets and compute exact static eval-stack depth per instruction!
     std::vector<bool> is_branch_target(n, false);
     std::vector<std::uint32_t> branch_target_idx(n, std::numeric_limits<std::uint32_t>::max());
     bool has_loop = false;
@@ -704,7 +728,6 @@ bool try_compile_script(std::uint32_t code_id,
     if (has_unsupported_cf)
         return false;
 
-    // Static stack-depth inference (guarantees 100% sound stack offsets at every instruction!).
     std::vector<int> depth_at(n, -1);
     std::vector<std::size_t> work;
     depth_at[0] = 0;
@@ -866,10 +889,9 @@ bool try_compile_script(std::uint32_t code_id,
     const std::size_t lbl_deopt_exit = e.new_label();
     const std::size_t lbl_get_var_fast = e.new_label();
 
-    // Prologue: push {r4-r7, lr} + sub sp, #4 (24B = 8-byte AAPCS aligned!).
     e.mark(0, 0, aot::kOpTagPrologue, "prologue");
     e.push((1 << 4) | (1 << 5) | (1 << 6) | (1 << 7), true);
-    e.emit16(0xB081); // sub sp, #4 -> 24B frame (8-byte aligned!)
+    e.emit16(0xB081);
     e.mov_reg(kRegHost, 0);
     e.mov_reg(kRegCtx, 1);
     e.ldr_imm(kRegLocals, kRegCtx, aot::kCtxOffLocalSlots);
@@ -879,7 +901,6 @@ bool try_compile_script(std::uint32_t code_id,
     e.cmp_imm8(2, 0);
     e.b_cond_long(kCondNE, lbl_deopt_bad_pc);
 
-    // Track compile-time known i32 constants per eval stack slot within a basic block!
     struct SlotConst {
         bool valid = false;
         std::int32_t value = 0;
@@ -890,8 +911,6 @@ bool try_compile_script(std::uint32_t code_id,
 
     auto clear_consts = [&]() { const_at.fill(SlotConst{}); last_sp_written = -1; };
 
-    // Emit a compact 4-byte check (cmp r0, #0; beq island_err_stub) instead of 14-byte inline PIC jump!
-    // Each island trampoline sits right inside the literal pool flush (guaranteed <= 240B away!).
     std::size_t island_err_lbl = e.new_label();
     std::size_t island_err_anchor = 0;
     std::vector<std::size_t> pending_island_errs;
@@ -926,7 +945,7 @@ bool try_compile_script(std::uint32_t code_id,
 
     for (std::size_t i = 0; i < n; ++i) {
         if (depth_at[i] < 0)
-            continue; // unreachable dead code!
+            continue;
         const int sp = depth_at[i];
         const auto &ins = insns[i];
         const auto gml_pc = ins.offset;
@@ -945,7 +964,6 @@ bool try_compile_script(std::uint32_t code_id,
                 return false;
         }
 
-        // Fused Pattern 1: true_local[a] = true_local[a] +/- imm (inline i32 fast path + host fallback!)
         if (i + 3 < n && sp == 0 &&
             !is_branch_target[i + 1] && !is_branch_target[i + 2] && !is_branch_target[i + 3] &&
             op == Opcode::push_local && local_info.insn_is_true_local[i] &&
@@ -980,7 +998,6 @@ bool try_compile_script(std::uint32_t code_id,
                     e.add_reg(0, 0, 1);
                 }
                 e.str_imm(0, 2, 0);
-                // Mark local_present bit
                 e.ldr_imm(1, kRegCtx, aot::kCtxOffLocalPresent);
                 e.ldr_imm(2, 1, (slot >> 5) * 4);
                 e.load_u32(3, 1u << (slot & 31));
@@ -1018,7 +1035,6 @@ bool try_compile_script(std::uint32_t code_id,
             continue;
         }
 
-        // General opcode lowering
         if (op == Opcode::push_i || (op == Opcode::push && is_i32_type(ins.type1) && !ins.has_reference())) {
             const auto v = ins.immediate_i32();
             e.load_u32(0, static_cast<std::uint32_t>(v));
@@ -1028,7 +1044,6 @@ bool try_compile_script(std::uint32_t code_id,
         } else if (op == Opcode::push || op == Opcode::push_local ||
                    op == Opcode::push_global || op == Opcode::push_builtin) {
             if (op == Opcode::push && !ins.has_reference() && ins.type1 != DataType::variable) {
-                // Inline real64/float32/int64 constants directly (0 blx calls!)
                 std::uint64_t bits = 0;
                 bool can_inline = false;
                 bool is_i32_const = false;
@@ -1090,7 +1105,6 @@ bool try_compile_script(std::uint32_t code_id,
                     has_sv = true;
                 }
                 if (has_sv && sv.size() <= 1) {
-                    // Inline kImmPkgEmpty (0xFFF80003) / kImmPkgCharSubtag (0xFFF80004 | ch): 0 blx!
                     const std::uint32_t hi = sv.empty() ? 0xFFF80003u : 0xFFF80004u;
                     const std::uint32_t lo = sv.empty() ? 0u : static_cast<unsigned char>(sv[0]);
                     emit_eval_addr(e, 2, sp);
@@ -1116,7 +1130,6 @@ bool try_compile_script(std::uint32_t code_id,
                 const auto lbl_next = e.new_label();
                 e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagLoadLocal,
                        "push L" + std::to_string(slot));
-                // Inline fast path: present bit == 1 AND non-RC (hi < 0xFFF90000: i32/double/char/empty)
                 e.ldr_imm(1, kRegCtx, aot::kCtxOffLocalPresent);
                 e.ldr_imm(2, 1, (slot >> 5) * 4);
                 e.load_u32(3, 1u << (slot & 31));
@@ -1201,19 +1214,17 @@ bool try_compile_script(std::uint32_t code_id,
                 const auto lbl_next = e.new_label();
                 e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagStoreLocal,
                        "pop L" + std::to_string(slot));
-                // Inline fast path: both src and dst are non-RC (hi < 0xFFF90000: i32/double/char/empty)
                 emit_eval_addr(e, 0, src);
-                e.ldr_imm(1, 0, 4);
+                e.ldr_imm(1, 0, 4); // src.hi
                 e.load_u32(3, 0xFFF90000u);
                 e.cmp_reg(1, 3);
                 e.b_short_cond(2 /* CS: >= 0xFFF90000 (RC) */, lbl_slow);
                 emit_local_addr(e, 2, slot);
-                e.ldr_imm(3, 2, 4);
-                e.load_u32(0, 0xFFF90000u);
-                e.cmp_reg(3, 0);
+                e.ldr_imm(0, 2, 4); // dst.hi
+                e.cmp_reg(0, 3);
                 e.b_short_cond(2 /* CS: >= 0xFFF90000 (RC) */, lbl_slow);
                 emit_eval_addr(e, 0, src);
-                e.ldr_imm(3, 0, 0);
+                e.ldr_imm(3, 0, 0); // src.lo
                 e.str_imm(3, 2, 0);
                 e.str_imm(1, 2, 4);
                 e.ldr_imm(1, kRegCtx, aot::kCtxOffLocalPresent);
@@ -1272,7 +1283,7 @@ bool try_compile_script(std::uint32_t code_id,
             emit_eval_addr(e, 0, dst);
             emit_eval_addr(e, 1, src);
             e.ldr_imm(2, 1, 4); // hi word
-            e.ldr_imm(3, 1, 0); // lo word (scheduled to hide r2 load-use!)
+            e.ldr_imm(3, 1, 0);
             e.cmp_reg(2, kRegTagI32);
             e.b_short_cond(kCondEQ, lbl_next);
             e.b_short_cond(3 /* CC: double/imm0 */, lbl_next);
@@ -1345,7 +1356,7 @@ bool try_compile_script(std::uint32_t code_id,
             } else {
                 emit_eval_addr(e, 3, sb);
                 e.ldr_imm(0, 2, 4); // a.tag
-                e.ldr_imm(1, 3, 4); // b.tag (hides r0 load-use interlock on ARM946E-S!)
+                e.ldr_imm(1, 3, 4);
                 e.cmp_reg(0, kRegTagI32);
                 e.b_short_cond(kCondNE, lbl_slow);
                 e.cmp_reg(1, kRegTagI32);
@@ -1386,22 +1397,71 @@ bool try_compile_script(std::uint32_t code_id,
         } else if (op == Opcode::div || op == Opcode::mod || op == Opcode::rem) {
             const int sa = sp - 2;
             const int sb = sp - 1;
-            e.mark(gml_pc, static_cast<std::uint16_t>(i),
-                   op == Opcode::div ? aot::kOpTagDiv : aot::kOpTagMod, opcode_name(op));
-            emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
-            e.mov_reg(0, kRegCtx);
-            e.load_u32(1, static_cast<std::uint32_t>(i));
-            emit_eval_addr(e, 2, sa);
-            emit_eval_addr(e, 3, sb);
-            emit_host_call_5(e, aot::kHostOffBinopVal, 2);
-            emit_check_host_ok(gml_pc);
+            if (op == Opcode::div && const_at[sb].valid && const_at[sb].value == 2) {
+                const auto lbl_slow = e.new_label();
+                const auto lbl_next = e.new_label();
+                e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagDiv, "div2");
+                emit_eval_addr(e, 2, sa);
+                e.ldr_imm(0, 2, 4);
+                e.cmp_reg(0, kRegTagI32);
+                e.b_short_cond(kCondNE, lbl_slow);
+                e.ldr_imm(0, 2, 0);
+                e.mov_imm8(1, 1);
+                e.emit16(0x4208); // tst r0, r1
+                e.b_short_cond(kCondNE, lbl_slow);
+                e.emit16(0x1040); // asr r0, r0, #1
+                e.str_imm(0, 2, 0);
+                e.b_short_uncond(lbl_next);
+                e.bind_label(lbl_slow);
+                emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
+                e.mov_reg(0, kRegCtx);
+                e.load_u32(1, static_cast<std::uint32_t>(i));
+                emit_eval_addr(e, 2, sa);
+                emit_eval_addr(e, 3, sb);
+                emit_host_call_5(e, aot::kHostOffBinopVal, 2);
+                emit_check_host_ok(gml_pc);
+                e.bind_label(lbl_next);
+                ++stats.strength_reduces;
+            } else {
+                e.mark(gml_pc, static_cast<std::uint16_t>(i),
+                       op == Opcode::div ? aot::kOpTagDiv : aot::kOpTagMod, opcode_name(op));
+                emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
+                e.mov_reg(0, kRegCtx);
+                e.load_u32(1, static_cast<std::uint32_t>(i));
+                emit_eval_addr(e, 2, sa);
+                emit_eval_addr(e, 3, sb);
+                emit_host_call_5(e, aot::kHostOffBinopVal, 2);
+                emit_check_host_ok(gml_pc);
+            }
             const_at[sa] = {false, 0};
             const_at[sb] = {false, 0};
             ++compiled_ops;
         } else if (op == Opcode::neg || op == Opcode::bit_not) {
             const int sa = sp - 1;
+            const auto lbl_slow = e.new_label();
+            const auto lbl_next = e.new_label();
             e.mark(gml_pc, static_cast<std::uint16_t>(i),
                    op == Opcode::neg ? aot::kOpTagNeg : aot::kOpTagNot, opcode_name(op));
+            emit_eval_addr(e, 2, sa);
+            e.ldr_imm(0, 2, 4);
+            e.cmp_reg(0, kRegTagI32);
+            e.b_short_cond(kCondNE, lbl_slow);
+            e.ldr_imm(0, 2, 0);
+            if (op == Opcode::neg) {
+                e.load_u32(1, 0x80000000u);
+                e.cmp_reg(0, 1);
+                e.b_short_cond(kCondEQ, lbl_slow);
+                e.emit16(0x4240); // neg r0, r0 (rsb r0, r0, #0)
+            } else if (ins.type1 == DataType::boolean) {
+                e.cmp_imm8(0, 0);
+                e.b_short_cond(kCondLE, lbl_slow);
+                e.mov_imm8(0, 0);
+            } else {
+                e.emit16(0x43C0); // mvn r0, r0
+            }
+            e.str_imm(0, 2, 0);
+            e.b_short_uncond(lbl_next);
+            e.bind_label(lbl_slow);
             emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
             e.mov_reg(0, kRegCtx);
             e.load_u32(1, static_cast<std::uint32_t>(i));
@@ -1409,6 +1469,7 @@ bool try_compile_script(std::uint32_t code_id,
             e.mov_reg(3, 2);
             emit_host_call(e, aot::kHostOffUnaryVal);
             emit_check_host_ok(gml_pc);
+            e.bind_label(lbl_next);
             const_at[sa] = {false, 0};
             ++compiled_ops;
         } else if (op == Opcode::conv) {
@@ -1416,7 +1477,6 @@ bool try_compile_script(std::uint32_t code_id,
             if (is_i32_type(ins.type2()) || ins.type2() == DataType::variable) {
                 ++compiled_ops;
             } else if (ins.type2() == DataType::real || ins.type2() == DataType::float32) {
-                // Fast path: if already double or i32 (hi <= 0xFFF80001), keep as-is without calling host!
                 const auto lbl_skip = e.new_label();
                 emit_eval_addr(e, 2, sa);
                 e.ldr_imm(0, 2, 4);
@@ -1461,7 +1521,6 @@ bool try_compile_script(std::uint32_t code_id,
                        "cmp " + cmp_symbol(ins.comparison()) + " + br");
                 emit_eval_addr(e, 2, sa);
                 if ((ins.comparison() == 3 || ins.comparison() == 4) && !const_at[sb].valid) {
-                    // Check inline 1-char string == / != (kImmPkgCharSubtag = 0xFFF80004) before i32 check!
                     const auto lbl_not_char = e.new_label();
                     const auto lbl_char_cmp = e.new_label();
                     emit_eval_addr(e, 3, sb);
@@ -1495,7 +1554,7 @@ bool try_compile_script(std::uint32_t code_id,
                 } else {
                     emit_eval_addr(e, 3, sb);
                     e.ldr_imm(0, 2, 4); // a.tag
-                    e.ldr_imm(1, 3, 4); // b.tag (hides r0 load-use interlock!)
+                    e.ldr_imm(1, 3, 4);
                     e.cmp_reg(0, kRegTagI32);
                     e.b_short_cond(kCondNE, lbl_do_slow);
                     e.cmp_reg(1, kRegTagI32);
@@ -1542,7 +1601,7 @@ bool try_compile_script(std::uint32_t code_id,
                 e.emit16(0xB002); // add sp, #8
                 emit_check_host_ok(gml_pc);
                 emit_eval_addr(e, 2, sa);
-                e.str_imm(kRegTagI32, 2, 4); // boolean stored as i32 0/1
+                e.str_imm(kRegTagI32, 2, 4);
                 const_at[sa] = {false, 0};
                 const_at[sb] = {false, 0};
                 ++compiled_ops;
@@ -1584,19 +1643,100 @@ bool try_compile_script(std::uint32_t code_id,
         } else if (op == Opcode::call) {
             const int argc = static_cast<int>(ins.word & 0xffffu);
             const int base_slot = sp - argc;
-            e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagCall,
-                   "call(" + std::to_string(argc) + ")");
-            emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
-            // host->call_fn(ctx, insn_idx, &eval_stack[base_slot], argc, &eval_stack[base_slot])
-            emit_eval_addr(e, 2, base_slot);
-            e.emit16(0xB082); // sub sp, #8
-            e.emit16(0x9200); // str r2, [sp, #0]
-            e.mov_reg(0, kRegCtx);
-            e.load_u32(1, static_cast<std::uint32_t>(i));
-            e.load_u32(3, static_cast<std::uint32_t>(argc));
-            emit_host_call(e, aot::kHostOffCallFn);
-            e.emit16(0xB002); // add sp, #8
-            emit_check_host_ok(gml_pc);
+            std::string_view fn_name;
+            if (argc == 1) {
+                const auto foff = static_cast<std::uint32_t>(program.origin + ins.offset);
+                const auto fit = funcs.file_offset_to_func_id.find(foff);
+                if (fit != funcs.file_offset_to_func_id.end() && fit->second < funcs.names.size())
+                    fn_name = funcs.names[fit->second];
+            }
+            if (argc == 1 && (fn_name == "ord" || fn_name == "string_length")) {
+                const auto lbl_slow = e.new_label();
+                const auto lbl_empty = e.new_label();
+                const auto lbl_done_fn = e.new_label();
+                e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagCall, std::string(fn_name));
+                emit_eval_addr(e, 2, base_slot);
+                e.ldr_imm(1, 2, 4); // hi
+                e.load_u32(3, 0xFFF80003u);
+                e.cmp_reg(1, 3);
+                e.b_short_cond(kCondEQ, lbl_empty);
+                e.load_u32(3, 0xFFF80004u);
+                e.cmp_reg(1, 3);
+                e.b_short_cond(kCondNE, lbl_slow);
+                if (fn_name == "ord") {
+                    e.ldr_imm(0, 2, 0);
+                    e.mov_imm8(3, 255);
+                    e.and_reg(0, 3);
+                } else {
+                    e.mov_imm8(0, 1);
+                }
+                e.str_imm(0, 2, 0);
+                e.str_imm(kRegTagI32, 2, 4);
+                e.b_short_uncond(lbl_done_fn);
+                e.bind_label(lbl_empty);
+                e.mov_imm8(0, 0);
+                e.str_imm(0, 2, 0);
+                e.str_imm(kRegTagI32, 2, 4);
+                e.b_short_uncond(lbl_done_fn);
+                e.bind_label(lbl_slow);
+                emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
+                emit_eval_addr(e, 2, base_slot);
+                e.emit16(0xB082);
+                e.emit16(0x9200);
+                e.mov_reg(0, kRegCtx);
+                e.load_u32(1, static_cast<std::uint32_t>(i));
+                e.mov_imm8(3, 1);
+                emit_host_call(e, aot::kHostOffCallFn);
+                e.emit16(0xB002);
+                emit_check_host_ok(gml_pc);
+                e.bind_label(lbl_done_fn);
+                ++stats.fused_ops;
+            } else if (argc == 1 && (fn_name == "floor" || fn_name == "round" || fn_name == "real" || fn_name == "abs")) {
+                const auto lbl_slow = e.new_label();
+                const auto lbl_done_fn = e.new_label();
+                e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagCall, std::string(fn_name));
+                emit_eval_addr(e, 2, base_slot);
+                e.ldr_imm(1, 2, 4);
+                e.cmp_reg(1, kRegTagI32);
+                e.b_short_cond(kCondNE, lbl_slow);
+                if (fn_name == "abs") {
+                    e.ldr_imm(0, 2, 0);
+                    e.cmp_imm8(0, 0);
+                    e.b_short_cond(kCondGE, lbl_done_fn);
+                    e.load_u32(1, 0x80000000u);
+                    e.cmp_reg(0, 1);
+                    e.b_short_cond(kCondEQ, lbl_slow);
+                    e.emit16(0x4240); // neg r0, r0
+                    e.str_imm(0, 2, 0);
+                }
+                e.b_short_uncond(lbl_done_fn);
+                e.bind_label(lbl_slow);
+                emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
+                emit_eval_addr(e, 2, base_slot);
+                e.emit16(0xB082);
+                e.emit16(0x9200);
+                e.mov_reg(0, kRegCtx);
+                e.load_u32(1, static_cast<std::uint32_t>(i));
+                e.mov_imm8(3, 1);
+                emit_host_call(e, aot::kHostOffCallFn);
+                e.emit16(0xB002);
+                emit_check_host_ok(gml_pc);
+                e.bind_label(lbl_done_fn);
+                ++stats.fused_ops;
+            } else {
+                e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagCall,
+                       "call(" + std::to_string(argc) + ")");
+                emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
+                emit_eval_addr(e, 2, base_slot);
+                e.emit16(0xB082); // sub sp, #8
+                e.emit16(0x9200); // str r2, [sp, #0]
+                e.mov_reg(0, kRegCtx);
+                e.load_u32(1, static_cast<std::uint32_t>(i));
+                e.load_u32(3, static_cast<std::uint32_t>(argc));
+                emit_host_call(e, aot::kHostOffCallFn);
+                e.emit16(0xB002); // add sp, #8
+                emit_check_host_ok(gml_pc);
+            }
             for (int k = base_slot; k < sp; ++k)
                 const_at[k] = {false, 0};
             ++compiled_ops;
@@ -1608,7 +1748,6 @@ bool try_compile_script(std::uint32_t code_id,
             const int src = sp - 1;
             e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagEnv, "push_env");
             emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
-            // host->push_env(ctx, &eval_stack[src], &eval_stack[src].lo)
             emit_eval_addr(e, 1, src);
             e.mov_reg(2, 1);
             e.mov_reg(0, kRegCtx);
@@ -1624,7 +1763,6 @@ bool try_compile_script(std::uint32_t code_id,
             const auto tidx = branch_target_idx[i];
             e.mark(gml_pc, static_cast<std::uint16_t>(i), aot::kOpTagEnv, "pop_env");
             emit_store_pc(e, gml_pc, sp != last_sp_written ? (last_sp_written = sp) : -1);
-            // Scratch out_again at eval_stack[sp] (safe since sp < kMaxEvalStack)
             const int tmp_slot = std::min(sp, static_cast<int>(aot::kMaxEvalStack) - 1);
             e.mov_reg(0, kRegCtx);
             e.load_u32(1, static_cast<std::uint32_t>(i));
@@ -1668,80 +1806,56 @@ bool try_compile_script(std::uint32_t code_id,
     e.emit16(0xB001); // add sp, #4
     e.pop((1 << 4) | (1 << 5) | (1 << 6) | (1 << 7), true);
 
-    // Shared per-script Thumb-1 get_var cache-hit helper (zero push/pop, zero C++ ABI on hit!).
-    // In: r0 = is_global (0=self, 1=global), r1 = insn_idx, r2 = eval_out (uint64_t*)
-    // Out: r0 = 1 on non-RC cache hit (eval_out populated), 0 on miss/RC.
     if (!e.flush_pool(false))
         return false;
     e.bind_label(lbl_get_var_fast);
     const auto lbl_gv_glob = e.new_label();
     const auto lbl_gv_chk_store = e.new_label();
     const auto lbl_gv_miss = e.new_label();
-    e.emit16(0x4694); // mov ip, r2 (save eval_out)
-    // r1 = insn_idx * 24
+    e.emit16(0x4694);
     e.lsl_imm(2, 1, 1);
     e.add_reg(1, 1, 2);
     e.lsl_imm(1, 1, 3);
-    // r2 = ctx->insns
-    e.load_u32(2, aot::kCtxOffInsns);
-    e.add_reg(2, 2, kRegCtx);
-    e.ldr_imm(2, 2, 0);
-    // r1 = insns[insn_idx].symbol_id (+16)
+    e.ldr_imm(2, kRegCtx, aot::kCtxOffInsns);
     e.add_reg(1, 1, 2);
     e.ldr_imm(1, 1, 16);
-    // r2 = ctx->var_cache + (sym & 255) * 24
     e.mov_imm8(3, 255);
     e.and_reg(3, 1);
     e.lsl_imm(2, 3, 1);
     e.add_reg(2, 2, 3);
     e.lsl_imm(2, 2, 3);
-    e.load_u32(3, aot::kCtxOffVarCache);
-    e.add_reg(3, 3, kRegCtx);
-    e.ldr_imm(3, 3, 0);
+    e.ldr_imm(3, kRegCtx, aot::kCtxOffVarCache);
     e.add_reg(2, 2, 3);
-    // vc.symbol == sym?
     e.ldr_imm(3, 2, 8);
     e.cmp_reg(3, 1);
     e.b_short_cond(kCondNE, lbl_gv_miss);
-    // vc.generation == ctx->var_cache_gen?
-    e.load_u32(1, aot::kCtxOffVarCacheGen);
-    e.add_reg(1, 1, kRegCtx);
-    e.ldr_imm(1, 1, 0);
+    e.ldr_imm(1, kRegCtx, aot::kCtxOffVarCacheGen);
     e.ldr_imm(3, 2, 12);
     e.cmp_reg(3, 1);
     e.b_short_cond(kCondNE, lbl_gv_miss);
-    // vc.engine_size == *ctx->engine_gen_ptr?
-    e.load_u32(1, aot::kCtxOffEngineGenPtr);
-    e.add_reg(1, 1, kRegCtx);
-    e.ldr_imm(1, 1, 0);
+    e.ldr_imm(1, kRegCtx, aot::kCtxOffEngineGenPtr);
     e.ldr_imm(1, 1, 0);
     e.ldr_imm(3, 2, 16);
     e.cmp_reg(3, 1);
     e.b_short_cond(kCondNE, lbl_gv_miss);
-    // Select self_store (+232) or global_store (+240)
     e.cmp_imm8(0, 0);
     e.b_short_cond(kCondNE, lbl_gv_glob);
-    e.load_u32(0, aot::kCtxOffSelfStore);
-    e.add_reg(0, 0, kRegCtx);
+    e.ldr_imm(1, kRegCtx, aot::kCtxOffSelfStore);
+    e.ldr_imm(0, kRegCtx, aot::kCtxOffSelfGenPtr);
     e.b_short_uncond(lbl_gv_chk_store);
     e.bind_label(lbl_gv_glob);
-    e.load_u32(0, aot::kCtxOffGlobalStore);
-    e.add_reg(0, 0, kRegCtx);
+    e.ldr_imm(1, kRegCtx, aot::kCtxOffGlobalStore);
+    e.ldr_imm(0, kRegCtx, aot::kCtxOffGlobalGenPtr);
     e.bind_label(lbl_gv_chk_store);
-    // r1 = store; if (!store || vc.store != store) miss
-    e.ldr_imm(1, 0, 0);
     e.cmp_imm8(1, 0);
     e.b_short_cond(kCondEQ, lbl_gv_miss);
     e.ldr_imm(3, 2, 0);
     e.cmp_reg(3, 1);
     e.b_short_cond(kCondNE, lbl_gv_miss);
-    // vc.store_generation == *store_gen_ptr?
-    e.ldr_imm(1, 0, 4);
-    e.ldr_imm(1, 1, 0);
+    e.ldr_imm(0, 0, 0);
     e.ldr_imm(3, 2, 20);
-    e.cmp_reg(3, 1);
+    e.cmp_reg(3, 0);
     e.b_short_cond(kCondNE, lbl_gv_miss);
-    // Load Value* and check non-RC (hi < 0xFFF90000)
     e.ldr_imm(3, 2, 4);
     e.ldr_imm(1, 3, 4);
     e.load_u32(2, 0xFFF90000u);
@@ -1798,6 +1912,7 @@ AotCompileSummary compile_dsi_aot(const std::filesystem::path &package_path,
 
     const std::uint8_t bc_ver = package.general_info() ? package.general_info()->bytecode_version : 15;
     const auto vari = build_vari_map(package);
+    const auto funcs = build_func_map(package);
     std::vector<std::string_view> str_table;
     str_table.reserve(package.strings().size());
     for (std::size_t si = 0; si < package.strings().size(); ++si)
@@ -1832,9 +1947,8 @@ AotCompileSummary compile_dsi_aot(const std::filesystem::path &package_path,
             const auto program = decode(raw_code, bc_ver);
             CompiledScript cs;
             CompileStats stats;
-            if (!try_compile_script(i, raw_code, program, vari, str_table, cs, stats))
+            if (!try_compile_script(i, raw_code, program, vari, funcs, str_table, cs, stats))
                 continue;
-            // Skip gigantic cold scripts (> 120 KB Thumb-1) so hot per-frame loops fill the budget.
             if (cs.code.size() > 122880u)
                 continue;
             const std::uint32_t name_ptr = bytes.u32(entry_ptr);
