@@ -39,8 +39,8 @@ struct DsiPackSummary {
 
 DsiPackSummary pack_dsi(const std::filesystem::path &package_path,
                         const std::filesystem::path &out_dir,
-                        double scale = 0.5,
-                        std::uint32_t max_dim = 1024);
+                        double scale = 1.0,
+                        std::uint32_t max_dim = 2048);
 
 void pack_dsi_audio(const std::filesystem::path &package_path,
                     const std::filesystem::path &out_dir,

@@ -1,3 +1,4 @@
+#include "aot_compile.hpp"
 #include "error.hpp"
 #include "pack_dsi.hpp"
 #include <cerrno>
@@ -14,7 +15,7 @@ namespace {
 
 void print_usage() {
     std::cout << "Usage:\n"
-                 "  regml-preprocessor <data.win> [out-dir] [--scale 0.5|1] [--max-dim N] [--max-rate HZ]\n"
+                 "  regml-preprocessor <data.win> [out-dir] [--scale 1|0.5] [--max-dim N] [--max-rate HZ]\n"
                  "  regml-preprocessor --help\n";
 }
 
@@ -51,12 +52,19 @@ int main(int argc, char **argv) {
         else
             out_dir = ".";
 
-        double scale = 0.5;
-        std::uint32_t max_dim = 1024;
+        double scale = 1.0;
+        std::uint32_t max_dim = 2048;
         std::uint32_t max_rate = 22050;
+        bool build_aot = true;
+        bool aot_only = false;
         for (; arg_index < argc; ++arg_index) {
             const std::string_view flag = argv[arg_index];
-            if (flag == "--scale" || flag == "--max-dim" || flag == "--max-rate") {
+            if (flag == "--no-aot") {
+                build_aot = false;
+            } else if (flag == "--aot-only") {
+                aot_only = true;
+                build_aot = true;
+            } else if (flag == "--scale" || flag == "--max-dim" || flag == "--max-rate") {
                 if (++arg_index >= argc)
                     throw regml::Error(regml::ErrorKind::usage, "missing value for " + std::string(flag));
                 if (flag == "--scale") {
@@ -84,8 +92,13 @@ int main(int argc, char **argv) {
                 throw regml::Error(regml::ErrorKind::usage, "unknown option: " + std::string(flag));
             }
         }
-        regml::pack_dsi(package_path, out_dir, scale, max_dim);
-        regml::pack_dsi_audio(package_path, out_dir, max_rate);
+        if (!aot_only) {
+            regml::pack_dsi(package_path, out_dir, scale, max_dim);
+            regml::pack_dsi_audio(package_path, out_dir, max_rate);
+        }
+        if (build_aot) {
+            regml::compile_dsi_aot(package_path, out_dir);
+        }
         return 0;
     } catch (const regml::Error &error) {
         std::cerr << "error: " << error.what() << '\n';

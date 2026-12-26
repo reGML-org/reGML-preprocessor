@@ -10,6 +10,8 @@ add_executable(regml-preprocessor
     src/main.cpp
     src/pack_dsi.cpp
     src/pack_dsi_audio.cpp
+    src/aot_compile.cpp
+    "${REGML_SRC_DIR}/decoder.cpp"
     "${REGML_SRC_DIR}/package.cpp"
     "${REGML_SRC_DIR}/error.cpp"
 )
@@ -17,6 +19,11 @@ add_executable(regml-preprocessor
 target_include_directories(regml-preprocessor PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${REGML_SRC_DIR}"
+)
+
+target_compile_definitions(regml-preprocessor PRIVATE
+    REGML_LOW_MEMORY=0
+    REGML_GLMODERN=0
 )
 
 if(EMSCRIPTEN)
